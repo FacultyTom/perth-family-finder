@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Perth Family Finder: curated official event pages, no Google News.
+"""Perth Family Finder v3: City of Stirling event-detail importer.
 
-Python standard library only. Event detail pages must expose machine-readable
-schema.org Event JSON-LD with a startDate and location. No invented facts.
-Missing/unparseable data is skipped. Permanent playgrounds require a separate
-verified-attractions importer in a future iteration.
+Uses the council's visible Date / Address / Cost fields, not Google News or
+JSON-LD alone. Conservative: skips uncertain dates and venues. No extra pip deps.
+Existing GitHub Actions secrets: SUPABASE_URL, SUPABASE_SECRET_KEY.
 """
 import datetime as dt
 import html
@@ -18,234 +17,161 @@ from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
+CALENDAR = 'https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar'
 BASE = os.getenv('SUPABASE_URL', '').rstrip('/')
 KEY = os.getenv('SUPABASE_SECRET_KEY', '')
 TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
-MAX_DAYS = 120
-SOURCES = [
-    ('City of Stirling', 'https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar',
-     'www.stirling.wa.gov.au', '/attractions-and-recreation/arts-and-events/events-calendar/'),
-    ('City of Joondalup', 'https://www.joondalup.wa.gov.au/whats-on/events-calendar',
-     'www.joondalup.wa.gov.au', '/whats-on/events-calendar/'),
-    ('City of Wanneroo', 'https://www.wanneroo.wa.gov.au/things-to-do/event-calendar',
-     'www.wanneroo.wa.gov.au', '/'),
-]
-# Exclude known non-event sections and irrelevant adult-only topics.
-SKIP = ('privacy', 'terms', 'contact', 'subscribe', 'news', 'policy', 'search',
-        'login', 'register', 'accessibility', 'about', 'council', 'feedback')
-FAMILY = ('family', 'families', 'children', 'kids', 'child', 'youth', 'teen',
-          'firework', 'festival', 'market', 'food truck', 'foodtruck', 'play',
-          'christmas', 'carols', 'cinema', 'movie', 'concert', 'show', 'fair',
-          'outdoor', 'nature', 'craft', 'workshop', 'sport', 'community',
-          'school holiday', 'all ages', 'exhibition', 'music')
-EXCLUDE = ('adults only', '18+', 'seniors only', 'aged 0-2', 'babies only',
-           'toddler only', 'business networking', 'governance workshop')
+MONTHS = {m.lower(): i for i, m in enumerate(('January','February','March','April','May','June','July','August','September','October','November','December'), 1)}
+FAMILY_TERMS = ('families', 'family', 'children', 'kids', 'child', 'youth', 'teen', 'firework', 'market', 'festival', 'carols', 'christmas', 'movie', 'cinema', 'fair', 'playground', 'school holiday', 'all ages', 'food truck', 'outdoor', 'concert', 'craft', 'workshop', 'community', 'music', 'nature')
+EXCLUDE = ('seniors club', 'retired blokes', 'adults only', '18+', 'mahjong', 'justice of the peace', 'tai chi', 'business networking')
 
-
-class Page(HTMLParser):
+class Document(HTMLParser):
     def __init__(self):
-        super().__init__()
-        self.links = []
-        self.scripts = []
-        self._script = False
-        self._chunks = []
+        super().__init__(); self.links=[]; self.lines=[]; self._buf=[]; self._skip=0; self._heading=False; self.headings=[]
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == 'a' and attrs.get('href'):
-            self.links.append(attrs['href'])
-        if tag == 'script' and 'ld+json' in attrs.get('type', '').lower():
-            self._script = True
-            self._chunks = []
+        a=dict(attrs)
+        if tag=='a' and a.get('href'): self.links.append(a['href'])
+        if tag in ('script','style','svg','noscript'): self._skip+=1
+        if tag in ('h1','h2'): self._heading=True
+        if tag in ('div','p','br','li','h1','h2','h3','dt','dd','time','section','article'): self.flush()
     def handle_data(self, data):
-        if self._script:
-            self._chunks.append(data)
+        if not self._skip: self._buf.append(data)
     def handle_endtag(self, tag):
-        if tag == 'script' and self._script:
-            self.scripts.append(''.join(self._chunks))
-            self._script = False
+        if tag in ('div','p','br','li','h1','h2','h3','dt','dd','time','section','article'):
+            s=self.flush()
+            if tag in ('h1','h2'):
+                if s: self.headings.append(s)
+                self._heading=False
+        if tag in ('script','style','svg','noscript'): self._skip=max(0,self._skip-1)
+    def flush(self):
+        s=re.sub(r'\s+',' ',html.unescape(' '.join(self._buf))).strip()
+        if s: self.lines.append(s)
+        self._buf=[]
+        return s
 
 
-def fetch(url, headers=None, method='GET', payload=None):
-    req = Request(url, data=payload, method=method, headers=headers or {
-        'User-Agent': 'PerthFamilyFinder/2.0 (personal family event discovery)',
-        'Accept': 'text/html,application/xhtml+xml'})
-    with urlopen(req, timeout=25) as r:
-        return r.read().decode('utf-8', 'replace')
+def get(url, headers=None, data=None, method='GET'):
+    req=Request(url,data=data,method=method,headers=headers or {'User-Agent':'Mozilla/5.0 (compatible; PerthFamilyFinder/3.0)','Accept':'text/html'})
+    with urlopen(req,timeout=30) as r: return r.read().decode('utf-8','replace')
 
 
-def schema_events(page):
-    def walk(node):
-        if isinstance(node, list):
-            for item in node:
-                yield from walk(item)
-        elif isinstance(node, dict):
-            types = node.get('@type', [])
-            if isinstance(types, str):
-                types = [types]
-            if any(str(t).split('/')[-1].lower() == 'event' for t in types):
-                yield node
-            for key in ('@graph', 'mainEntity', 'itemListElement'):
-                if key in node:
-                    yield from walk(node[key])
-    for raw in page.scripts:
-        try:
-            yield from walk(json.loads(raw))
-        except (ValueError, TypeError):
-            continue
+def detail_links(doc):
+    prefix=urlparse(CALENDAR).path.rstrip('/')+'/'
+    out=[]
+    for href in doc.links:
+        u=urljoin(CALENDAR,href).split('#')[0].split('?')[0]
+        p=urlparse(u)
+        if p.scheme!='https' or p.hostname!='www.stirling.wa.gov.au': continue
+        if not p.path.startswith(prefix): continue
+        if p.path.rstrip('/')==urlparse(CALENDAR).path.rstrip('/'): continue
+        if any(x in p.path for x in ('promote-your-event','/search','/filter')): continue
+        if u not in out: out.append(u)
+    return out[:80]
 
 
-def date_from(value):
-    if not value:
-        return None
-    if isinstance(value, list):
-        value = next((v for v in value if isinstance(v, str)), '')
-    if not isinstance(value, str):
-        return None
-    m = re.search(r'\b(20\d{2}-\d{2}-\d{2})\b', value)
-    if not m:
-        return None
-    try:
-        return dt.date.fromisoformat(m.group(1))
-    except ValueError:
-        return None
+def field(lines,label):
+    # Council event pages have separate Date / Address / Cost labels.
+    for i,s in enumerate(lines):
+        if s.lower()==label.lower():
+            return ' '.join(lines[i+1:i+4])[:350]
+        if s.lower().startswith(label.lower()+':'):
+            return s[len(label)+1:].strip()
+    return ''
 
 
-def plain(value):
-    return re.sub(r'\s+', ' ', re.sub('<[^>]+>', ' ', html.unescape(str(value or '')))).strip()
+def parse_dates(s):
+    # E.g. "4.30pm - 9.00pm, 20 December 2026" or "Friday 27 November – Sunday 27 December 2026"
+    pattern=r'\b(\d{1,2})\s+('+'|'.join(MONTHS)+r')\s+(20\d{2})\b'
+    found=[]
+    for day,month,year in re.findall(pattern,s,re.I):
+        try: found.append(dt.date(int(year),MONTHS[month.lower()],int(day)))
+        except ValueError: pass
+    return found
 
 
-def location_text(loc):
-    if isinstance(loc, list):
-        loc = next((x for x in loc if x), None)
-    if isinstance(loc, str):
-        return plain(loc)
-    if not isinstance(loc, dict):
-        return ''
-    address = loc.get('address') or {}
-    if isinstance(address, str):
-        address = {'streetAddress': address}
-    bits = [loc.get('name', '')]
-    if isinstance(address, dict):
-        bits.extend(address.get(k, '') for k in ('streetAddress', 'addressLocality', 'addressRegion'))
-    return ', '.join(plain(x) for x in bits if x)
-
-
-def category_for(text):
-    t = text.lower()
-    if 'firework' in t:
-        return 'Fireworks'
-    if any(x in t for x in ('food truck', 'foodtruck', 'market', 'street food')):
-        return 'Food & markets'
-    if any(x in t for x in ('playground', 'nature play', 'play space')):
-        return 'Playgrounds'
-    if any(x in t for x in ('hike', 'trail', 'nature walk', 'outdoor adventure')):
-        return 'Outdoor adventures'
+def category(s):
+    t=s.lower()
+    if 'firework' in t: return 'Fireworks'
+    if any(w in t for w in ('food truck','foodtruck','market','street food')): return 'Food & markets'
+    if any(w in t for w in ('playground','nature play','play space')): return 'Playgrounds'
+    if any(w in t for w in ('hiking','trail','nature walk')): return 'Outdoor adventures'
     return 'Family events'
 
 
-def convert(event, detail_url, source):
-    title = plain(event.get('name'))
-    description = plain(event.get('description'))
-    when = date_from(event.get('startDate'))
-    place = location_text(event.get('location'))
-    content = (title + ' ' + description).lower()
-    if not title or not when or not place:
-        return None
-    if not (TODAY <= when <= TODAY + dt.timedelta(days=MAX_DAYS)):
-        return None
-    if not any(word in content for word in FAMILY) or any(word in content for word in EXCLUDE):
-        return None
-    # Reject online-only events; avoid mistaking national/overseas events for Perth.
-    if 'virtual' in str(event.get('eventAttendanceMode', '')).lower() or 'online only' in place.lower():
-        return None
-    # Source is a Perth council calendar; retain organiser-supplied venue, don't guess suburb.
-    offers = event.get('offers')
-    if isinstance(offers, list):
-        offers = offers[0] if offers else None
-    cost = None
-    if isinstance(offers, dict):
-        price = offers.get('price')
-        if price is not None:
-            cost = 'Free' if str(price) in ('0', '0.00') else str(price) + (' ' + str(offers.get('priceCurrency', 'AUD')))
-    start = event.get('startDate')
-    if not isinstance(start, str):
-        start = when.isoformat()
-    return {
-        'title': title[:250],
-        'description': (description or 'See organiser listing for event details.')[:1200],
-        'category': category_for(content),
-        'location': place[:500],
-        'event_date': start,
-        'cost': cost,
-        'source_url': detail_url,
-    }
-
-
-def candidate_links(page, base, host, prefix):
-    found = []
-    for href in page.links:
-        url = urljoin(base, href).split('#')[0].split('?')[0].rstrip('/')
-        parsed = urlparse(url)
-        if parsed.scheme != 'https' or parsed.hostname != host:
-            continue
-        path = parsed.path.lower()
-        if not path.startswith(prefix.lower()) or path.rstrip('/') == urlparse(base).path.rstrip('/').lower():
-            continue
-        if any('/' + word + '/' in path for word in SKIP):
-            continue
-        if url not in found:
-            found.append(url)
-    return found[:50]
+def parse_event(doc,url):
+    lines=doc.lines
+    title=next((x for x in doc.headings if x.lower() not in ('events calendar','city of stirling - events calendar') and len(x)>4), '')
+    # Some templates put site name in H1; use URL slug only as a fallback for title.
+    if not title or 'city of stirling' in title.lower():
+        title=urlparse(url).path.rstrip('/').split('/')[-1].replace('-',' ').title()
+    date_block=field(lines,'Date')
+    address_block=field(lines,'Address')
+    cost_block=field(lines,'Cost')
+    dates=parse_dates(date_block)
+    if not dates:
+        # Event may have Date and value merged or a range with year only on the end.
+        dates=parse_dates(' '.join(lines[max(0,next((i for i,s in enumerate(lines) if s.lower()=='date'),0)):][:8]))
+    if not dates: return None,'no explicit date'
+    # For a range, retain an ongoing event until its final listed date.
+    start,end=dates[0],dates[-1]
+    if end<TODAY or start>TODAY+dt.timedelta(days=120): return None,'outside next 120 days'
+    if not address_block or address_block.lower().startswith(('cost','event types','get directions','date')):
+        return None,'missing venue'
+    text=' '.join(lines)
+    relevance=(title+' '+text[:1800]).lower()
+    if not any(x in relevance for x in FAMILY_TERMS): return None,'not family oriented'
+    if any(x in title.lower() for x in EXCLUDE): return None,'adult-only / low relevance'
+    # Strip adjacent field labels from the extracted address.
+    address=re.split(r'\b(Get directions|Cost|Event types|Book now)\b',address_block,flags=re.I)[0].strip()
+    if len(address)<5: return None,'invalid venue'
+    # Prefer actual event description after contact fields; don't manufacture details.
+    desc=''
+    for marker in ('Contact details','Book now','Event types'):
+        if marker in lines:
+            idx=lines.index(marker)
+            candidates=[x for x in lines[idx+1:idx+18] if len(x)>65 and x not in (title,address)]
+            if candidates: desc=candidates[0];break
+    if not desc:
+        desc=next((x for x in lines if len(x)>75 and title.lower() not in x.lower() and 'community events calendar' not in x.lower()),'See the City of Stirling event page for full details.')
+    cost='Free' if re.search(r'\bfree\b',cost_block,re.I) else (cost_block[:100] if cost_block and not cost_block.lower().startswith('event types') else None)
+    return {'title':title[:250],'description':desc[:1000],'category':category(title+' '+desc),
+            'location':address[:400],'event_date':max(start,TODAY).isoformat(),
+            'cost':cost,'source_url':url},'accepted'
 
 
 def save(row):
-    payload = json.dumps([row]).encode()
-    headers = {'apikey': KEY, 'Content-Type': 'application/json',
-               'Prefer': 'resolution=ignore-duplicates,return=minimal'}
-    fetch(BASE + '/rest/v1/activities?on_conflict=source_url', headers, 'POST', payload)
+    headers={'apikey':KEY,'Content-Type':'application/json','Prefer':'resolution=ignore-duplicates,return=minimal'}
+    get(BASE+'/rest/v1/activities?on_conflict=source_url',headers,json.dumps([row]).encode(),'POST')
 
 
 def main():
     if not BASE.startswith('https://') or not KEY:
-        print('Missing SUPABASE_URL or SUPABASE_SECRET_KEY.', file=sys.stderr)
-        return 1
-    inspected = accepted = failures = 0
-    for name, listing, host, prefix in SOURCES:
-        print(f'Checking {name}: {listing}', flush=True)
+        print('Missing Supabase secrets',file=sys.stderr);return 1
+    try:
+        doc=Document();doc.feed(get(CALENDAR));doc.flush()
+        links=detail_links(doc)
+    except Exception as exc:
+        print(f'Cannot load Stirling calendar: {exc}',file=sys.stderr);return 1
+    print(f'Stirling: {len(links)} candidate detail links',flush=True)
+    counts={};writes=0;errors=0
+    for url in links:
         try:
-            page = Page(); page.feed(fetch(listing))
-            links = candidate_links(page, listing, host, prefix)
-            print(f'  {len(links)} candidate detail links', flush=True)
-        except Exception as exc:
-            print(f'  Source unavailable: {exc}', flush=True)
-            failures += 1
-            continue
-        for link in links:
-            try:
-                p = Page(); p.feed(fetch(link))
-                inspected += 1
-                rows = [row for ev in schema_events(p) if (row := convert(ev, link, name))]
-                for row in rows:
-                    save(row)
-                    accepted += 1
-            except HTTPError as exc:
-                if exc.code in (401, 403) and 'supabase.co' in str(exc.url):
-                    print(f'Supabase rejected writes (HTTP {exc.code}).', file=sys.stderr)
-                    return 1
-                print(f'  Skipping inaccessible detail: HTTP {exc.code} {link}', flush=True)
-            except (URLError, TimeoutError, ValueError) as exc:
-                print(f'  Skipping detail: {type(exc).__name__}: {exc}', flush=True)
-            time.sleep(0.35)
-        time.sleep(2)
-    print(f'Summary: {inspected} detail pages checked, {accepted} valid event writes '
-          f'(including duplicates ignored), {failures} unavailable sources.', flush=True)
-    if failures == len(SOURCES):
-        print('All official sources unavailable; failing workflow.', file=sys.stderr)
-        return 1
-    if not accepted:
-        print('No eligible structured upcoming events found. No generic headlines inserted.', flush=True)
+            p=Document();p.feed(get(url));p.flush()
+            row,reason=parse_event(p,url)
+            counts[reason]=counts.get(reason,0)+1
+            if row:
+                save(row);writes+=1
+                print(f'ACCEPT: {row["title"]} | {row["event_date"]} | {row["location"]}',flush=True)
+            else:
+                print(f'SKIP ({reason}): {url.rsplit("/",1)[-1]}',flush=True)
+        except HTTPError as exc:
+            print(f'ERROR HTTP {exc.code}: {url}',flush=True);errors+=1
+            if 'supabase.co' in exc.url and exc.code in (401,403):return 1
+        except (URLError,TimeoutError,ValueError) as exc:
+            print(f'ERROR {type(exc).__name__}: {url}: {exc}',flush=True);errors+=1
+        time.sleep(0.4)
+    print(f'SUMMARY: {len(links)} links, {writes} accepted writes (duplicates may be ignored), {errors} errors; rejection reasons: {counts}',flush=True)
+    if not links or errors>=len(links):return 1
     return 0
 
-
-if __name__ == '__main__':
-    sys.exit(main())
+if __name__=='__main__':sys.exit(main())
