@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Perth Family Finder v4: multi-council, conservative family-event importer.
+"""Perth Family Finder v4.1: source-specific multi-region discovery.
 
-Sources: Stirling, Joondalup, Vincent, Subiaco. No Google News.
-Only import events with a source-page date, location and family relevance.
-Requires existing SUPABASE_URL and SUPABASE_SECRET_KEY Actions secrets.
+Stirling: sitemap + Next event navigation. Joondalup: Date:/Locations:/Suitable for:.
+Vincent: event body + trailing day/month/year, Venue:, Type:.
+Subiaco: Event Date/Address/Event Category. No Google News or guessed details.
+Requires existing SUPABASE_URL and SUPABASE_SECRET_KEY secrets. No pip dependencies.
 """
 import datetime as dt
 import html
@@ -19,20 +20,21 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 import xml.etree.ElementTree as ET
 
-BASE = os.getenv('SUPABASE_URL', '').rstrip('/')
-KEY = os.getenv('SUPABASE_SECRET_KEY', '')
-TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
-MONTHS = {x.lower(): i for i,x in enumerate('January February March April May June July August September October November December'.split(),1)}
-DATE = re.compile(r'\b(\d{1,2})\s+('+'|'.join(MONTHS)+r')(?:\s+(20\d{2}))?\b',re.I)
-SOURCES = [
- {'name':'Stirling','host':'www.stirling.wa.gov.au','listing':'https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar','prefix':'/attractions-and-recreation/arts-and-events/events-calendar/','seed':'https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar/city-of-stirling-christmas-lights-2026','limit':100},
- {'name':'Joondalup','host':'www.joondalup.wa.gov.au','listing':'https://www.joondalup.wa.gov.au/whats-on/events-calendar','prefix':'/whats-on/events-calendar/','seed':'https://www.joondalup.wa.gov.au/whats-on/events-calendar/better-meetings','limit':80},
- {'name':'Vincent','host':'www.vincent.wa.gov.au','listing':'https://www.vincent.wa.gov.au/events/','prefix':'/events/','seed':None,'limit':65},
- {'name':'Subiaco','host':'www.subiaco.wa.gov.au','listing':'https://www.subiaco.wa.gov.au/see-do/good-to-know/events/','prefix':'/see-do/good-to-know/events/','seed':None,'limit':40},
+BASE=os.getenv('SUPABASE_URL','').rstrip('/')
+KEY=os.getenv('SUPABASE_SECRET_KEY','')
+TODAY=dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+MONTHS={m.lower():i for i,m in enumerate('January February March April May June July August September October November December'.split(),1)}
+MONTHS.update({name[:3]:number for name,number in list(MONTHS.items())})
+DATE_RE=re.compile(r'\b(\d{1,2})\s+('+'|'.join(sorted(MONTHS,key=len,reverse=True))+r')(?:\s*,?\s*(20\d{2}))?\b',re.I)
+SOURCES=[
+ dict(name='Stirling',host='www.stirling.wa.gov.au',listing='https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar',prefix='/attractions-and-recreation/arts-and-events/events-calendar/',seed='https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar/city-of-stirling-christmas-lights-2026',limit=100),
+ dict(name='Joondalup',host='www.joondalup.wa.gov.au',listing='https://www.joondalup.wa.gov.au/whats-on/events-calendar',prefix='/whats-on/events-calendar/',seed=None,limit=100),
+ dict(name='Vincent',host='www.vincent.wa.gov.au',listing='https://www.vincent.wa.gov.au/events/',prefix='/events/',seed=None,limit=90),
+ dict(name='Subiaco',host='www.subiaco.wa.gov.au',listing='https://www.subiaco.wa.gov.au/see-do/good-to-know/events/',prefix='/see-do/good-to-know/events/',seed=None,limit=90),
 ]
-BLOCK = [r'\bwills?\b.{0,40}\bestate\b',r'\bretired blokes?\b',r'\bseniors? (club|only|program)\b',r'\btransforming your verge\b',r'\bwaterwise gardening\b',r'\bjustice of the peace\b',r'\b(adults? only|18\+|business networking)\b',r'\bprobate\b',r'\baged care\b',r'\b(?:baby|babies|toddler|under 5|ages 0[–-]5) only\b']
-STRONG = [r'\bfamil(?:y|ies)[ -]friendly\b',r'\bfamilies and children\b',r'\bfor (kids|children|families|teens)\b',r'\bkids? (market|festival|show|workshop|activities|craft|concert)\b',r'\bschool holidays?\b',r'\ball ages\b',r'\b(pony rides|face painting|family fun fair)\b',r'\bsuitable for:\s*(children|families|all ages|youth)\b']
-ACTIVITY = [r'\bfireworks?\b',r'\bcarols?\b',r'\bchristmas lights?\b',r'\b(food truck|twilight|night|kids) market\b',r'\b(festival|carnival|outdoor cinema|movie night|playground|nature play|skate park)\b']
+BLOCK=[r'\bwills?\b.{0,40}\bestate\b',r'\bretired blokes?\b',r'\bseniors? (?:club|only|program)\b',r'\btransforming your verge\b',r'\bwaterwise gardening\b',r'\bjustice of the peace\b',r'\b(?:adults? only|18\+|business networking)\b',r'\bprobate\b',r'\baged care\b',r'\b(?:council meeting|briefing session|annual general meeting of electors)\b',r'\b(?:under five|under 5|baby rhymetime|babies only)\b']
+STRONG=[r'\bfamil(?:y|ies)[ -]friendly\b',r'\bfamilies and children\b',r'\bfor (?:kids|children|families|teens)\b',r'\bkids? (?:market|festival|show|workshop|activities|craft|concert)\b',r'\bschool holidays?\b',r'\ball ages\b',r'\b(?:pony rides|face painting|family fun fair)\b',r'\bsuitable for\s*:?\s*(?:families|children|all ages|youth)\b',r'\bages?\s*(?:6|7|8|9|10|11|12|13)\s*\+?\b']
+ACTIVITY=[r'\bfireworks?\b',r'\bcarols?\b',r'\bchristmas lights?\b',r'\b(?:food truck|twilight|night|kids) market\b',r'\b(?:festival|carnival|outdoor cinema|movie night|playground|nature play|skate park)\b']
 
 class Page(HTMLParser):
  def __init__(self):
@@ -59,7 +61,7 @@ class Page(HTMLParser):
   if tag in ('script','style','noscript','svg'):self.skip=max(0,self.skip-1)
 
 def fetch(url,data=None,headers=None,method='GET'):
- h=headers or {'User-Agent':'Mozilla/5.0 (compatible; PerthFamilyFinder/4.0)','Accept':'text/html,application/xml'}
+ h=headers or {'User-Agent':'Mozilla/5.0 (compatible; PerthFamilyFinder/4.1)','Accept':'text/html,application/xml'}
  with urlopen(Request(url,data=data,headers=h,method=method),timeout=25) as r:
   raw=r.read(3000001)
   if len(raw)>3000000:raise ValueError('Response exceeds 3MB')
@@ -68,25 +70,26 @@ def page(url):
  p=Page();p.feed(fetch(url));p.flush();return p
 
 def valid(src,url):
- u=urlparse(url);path=u.path
- if u.scheme!='https' or u.hostname!=src['host'] or not path.startswith(src['prefix']):return False
- tail=path[len(src['prefix']):].strip('/')
- if not tail or tail in ('promote-your-event','general') or any(x in tail for x in ('search','filter','calendar')):return False
- return tail.count('/')<=1
+ u=urlparse(url)
+ if u.scheme!='https' or u.hostname!=src['host'] or not u.path.startswith(src['prefix']):return False
+ tail=u.path[len(src['prefix']):].strip('/')
+ if not tail or tail in ('promote-your-event','general','dont-miss','what-s-on') or any(x in tail for x in ('/search','/filter')):return False
+ if src['name']=='Vincent':return bool(re.search(r'/\d+$',tail))
+ return '/' not in tail
 
 def links(src,p,current):
- result=[]
- for item in p.links:
-  url=urljoin(current,item['href']).split('?')[0].split('#')[0].rstrip('/')
-  if valid(src,url) and url not in result:result.append(url)
- return result
+ out=[]
+ for a in p.links:
+  u=urljoin(current,a['href']).split('?')[0].split('#')[0].rstrip('/')
+  if valid(src,u) and u not in out:out.append(u)
+ return out
 
 def sitemap(src):
  try:maps=re.findall(r'^Sitemap:\s*(\S+)',fetch('https://'+src['host']+'/robots.txt'),re.I|re.M)
  except Exception:maps=[]
- todo=deque(dict.fromkeys(maps+['https://'+src['host']+'/sitemap.xml']));seen=set();found=set()
- while todo and len(seen)<12 and len(found)<200:
-  u=todo.popleft()
+ queue=deque(dict.fromkeys(maps+['https://'+src['host']+'/sitemap.xml']));seen=set();found=set()
+ while queue and len(seen)<15 and len(found)<300:
+  u=queue.popleft()
   if u in seen or urlparse(u).hostname!=src['host']:continue
   seen.add(u)
   try:root=ET.fromstring(fetch(u))
@@ -94,24 +97,25 @@ def sitemap(src):
   for node in root.iter():
    if node.tag.split('}')[-1]!='loc' or not node.text:continue
    loc=node.text.strip().split('?')[0].rstrip('/')
-   if loc.endswith('.xml') and urlparse(loc).hostname==src['host']:todo.append(loc)
+   if loc.endswith('.xml') and urlparse(loc).hostname==src['host']:queue.append(loc)
    elif valid(src,loc):found.add(loc)
  return sorted(found)
 
 def field(lines,label):
  for i,s in enumerate(lines):
-  if s.lower().rstrip(':')==label.lower().rstrip(':'):return lines[i+1] if i+1<len(lines) else ''
-  if s.lower().startswith(label.lower()+':') and len(s)>len(label)+1:return s[len(label)+1:].strip()
+  if s.casefold().rstrip(':')==label.casefold().rstrip(':'):return lines[i+1] if i+1<len(lines) else ''
+  m=re.match(r'^'+re.escape(label)+r'\s*:\s*(.+)$',s,re.I)
+  if m:return m.group(1)
  return ''
 
-def parse_date(text):
- matches=list(DATE.finditer(text));years=[int(m.group(3)) for m in matches if m.group(3)]
+def parse_dates(text):
+ matches=list(DATE_RE.finditer(text));years=[int(m.group(3)) for m in matches if m.group(3)]
  if not years:return None
- result=[]
+ out=[]
  for m in matches:
-  try:result.append(dt.date(int(m.group(3)) if m.group(3) else years[-1],MONTHS[m.group(2).lower()],int(m.group(1))))
+  try:out.append(dt.date(int(m.group(3)) if m.group(3) else years[-1],MONTHS[m.group(2).lower()],int(m.group(1))))
   except ValueError:return None
- return result[0],result[-1]
+ return out[0],out[-1]
 
 def category(text):
  t=text.lower()
@@ -122,27 +126,38 @@ def category(text):
  return 'Family events'
 
 def extract(src,p,url):
- title=next((x for x in p.headings if x.lower() not in ('events calendar','events','discover more in stirling','what\'s on','general')),'')
+ name=src['name'];lines=p.lines
+ title=next((x for x in p.headings if x.lower() not in ('events calendar','events','discover more in stirling',"what's on",'general','all events','in this section')),'')
  if not title:return None,'no title'
- lines=p.lines
- if src['name']=='Stirling':
+ if name=='Stirling':
   date_text=field(lines,'Date');location=field(lines,'Address');cost=field(lines,'Cost')
- elif src['name']=='Joondalup':
+ elif name=='Joondalup':
   date_text=field(lines,'Date');location=field(lines,'Locations') or field(lines,'Location');cost=field(lines,'Cost')
- else:
-  date_text=field(lines,'Date') or field(lines,'When');location=field(lines,'Location') or field(lines,'Venue') or field(lines,'Address');cost=field(lines,'Cost')
- dates=parse_date(date_text)
+  suitable=field(lines,'Suitable for')
+  if re.search(r'\badults?\b',suitable,re.I) and not re.search(r'\b(?:families|children|all ages)\b',suitable,re.I):return None,'adult audience'
+ elif name=='Vincent':
+  # Vincent uses an event information block at the bottom of the detail page.
+  # Example: "Wednesday 16 December 2026", "Venue:", "Free", "Type: General".
+  date_text=field(lines,'Date') or field(lines,'When')
+  if not parse_dates(date_text):
+   candidates=[x for x in lines if DATE_RE.search(x) and re.search(r'20\d{2}',x)]
+   date_text=candidates[-1] if candidates else ''
+  location=field(lines,'Venue') or field(lines,'Location') or field(lines,'Address')
+  cost=field(lines,'Cost')
+ elif name=='Subiaco':
+  date_text=field(lines,'Event Date');location=field(lines,'Address');cost=field(lines,'Event Cost')
+ else:return None,'unsupported source'
+ dates=parse_dates(date_text)
  if not dates:return None,'missing full date'
  start,end=dates
  if end<TODAY or start>TODAY+dt.timedelta(days=120):return None,'outside date window'
- if not location or location.lower() in ('cost','time','get directions','event types','location') or len(location)<5:return None,'missing location'
- # Event description must come from content after the event heading, not site navigation.
+ if not location or location.lower() in ('cost','time','get directions','event types','location','event date') or len(location)<5:return None,'missing location'
  try:idx=lines.index(title)
  except ValueError:idx=0
  text=lines[idx:]
- desc=next((s for s in text if len(s)>=70 and s!=title and not s.lower().startswith(('if you\'re looking','the city of','contact details','copyright','this events calendar'))),'')
+ desc=next((s for s in text if len(s)>=70 and s!=title and not s.lower().startswith(("if you're looking",'the city of','contact details','copyright','this events calendar'))),'')
  if not desc:return None,'missing description'
- tags=' '.join(text[:25]);context=(title+' '+desc+' '+tags).lower()
+ tags=' '.join(text[:35]);context=(title+' '+desc+' '+tags).lower()
  if any(re.search(x,context,re.I) for x in BLOCK):return None,'adult or unsuitable'
  if not (any(re.search(x,context,re.I) for x in STRONG) or any(re.search(x,title+' '+desc,re.I) for x in ACTIVITY)):
   return None,'no family evidence'
@@ -150,16 +165,16 @@ def extract(src,p,url):
          'event_date':max(start,TODAY).isoformat(),'cost':cost[:100] if cost else None,'source_url':url},'accepted'
 
 def save(row):
- headers={'apikey':KEY,'Content-Type':'application/json','Prefer':'resolution=ignore-duplicates,return=minimal'}
- fetch(BASE+'/rest/v1/activities?on_conflict=source_url',json.dumps([row]).encode(),headers,'POST')
+ h={'apikey':KEY,'Content-Type':'application/json','Prefer':'resolution=ignore-duplicates,return=minimal'}
+ fetch(BASE+'/rest/v1/activities?on_conflict=source_url',json.dumps([row]).encode(),h,'POST')
 
 def run_source(src):
  reasons=Counter();errors=0;writes=0
  try:
-  listing=page(src['listing']);seed_links=links(src,listing,src['listing']);seed_links+=sitemap(src)
+  p=page(src['listing']);candidates=links(src,p,src['listing'])+sitemap(src)
  except Exception as exc:
-  print(src['name'],'listing error:',type(exc).__name__,str(exc)[:120],flush=True);return 0,1
- queue=deque(dict.fromkeys(([src['seed']] if src['seed'] else [])+seed_links));seen=set()
+  print(src['name'],'listing error:',type(exc).__name__,str(exc)[:100],flush=True);return 0,1
+ queue=deque(dict.fromkeys(([src['seed']] if src['seed'] else [])+candidates));seen=set()
  print(src['name'],'initial candidate URLs:',len(queue),flush=True)
  while queue and len(seen)<src['limit']:
   url=queue.popleft()
@@ -168,13 +183,15 @@ def run_source(src):
   try:
    p=page(url)
    if src['name']=='Stirling':
-    for link in p.links:
-     if 'next event' in link['text'].lower() or 'previous event' in link['text'].lower():
-      target=urljoin(url,link['href']).split('?')[0].split('#')[0].rstrip('/')
+    for a in p.links:
+     if 'next event' in a['text'].lower() or 'previous event' in a['text'].lower():
+      target=urljoin(url,a['href']).split('?')[0].split('#')[0].rstrip('/')
       if valid(src,target) and target not in seen and target not in queue:queue.append(target)
    row,reason=extract(src,p,url);reasons[reason]+=1
    if row:
     save(row);writes+=1;print('ACCEPT',src['name'],row['title'],'|',row['event_date'],flush=True)
+   elif reason=='missing full date' and reasons[reason]<=3:
+    print('DATE DIAGNOSTIC',src['name'],urlparse(url).path,'|',[(x[:90]) for x in p.lines if DATE_RE.search(x)][:5],flush=True)
   except HTTPError as exc:
    errors+=1;print('HTTP ERROR',src['name'],exc.code,urlparse(url).path,flush=True)
    if 'supabase.co' in str(exc.url) and exc.code in (401,403):raise
@@ -189,12 +206,10 @@ def main():
   print('Missing SUPABASE_URL or SUPABASE_SECRET_KEY',file=sys.stderr);return 1
  total=0;errors=0
  for src in SOURCES:
-  try:
-   a,b=run_source(src);total+=a;errors+=b
+  try:a,b=run_source(src);total+=a;errors+=b
   except HTTPError as exc:
    print('Database authorization failure:',exc.code,file=sys.stderr);return 1
   time.sleep(2)
  print('TOTAL SUMMARY:',total,'accepted write requests (duplicates possible);',errors,'source/page errors',flush=True)
- if total==0:print('No verified new event candidates. Check SOURCE SUMMARY diagnostics.',flush=True)
  return 0
 if __name__=='__main__':sys.exit(main())
