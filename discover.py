@@ -1,158 +1,292 @@
 #!/usr/bin/env python3
-"""Perth Family Finder v3.1: read-only City of Stirling diagnostics.
+"""Perth Family Finder v3.2: targeted City of Stirling event importer.
 
-Drop-in replacement for discover.py. Runs under the existing GitHub Actions
-workflow. Never connects to Supabase or writes to the database.
-Prints bounded, sanitised diagnostics only; does not print secrets or raw HTML.
+Discover URLs from the official calendar's 'Next event' links, plus XML sitemaps
+when available. Parse visible event fields. No Google News or invented details.
+Requires existing SUPABASE_URL and SUPABASE_SECRET_KEY Actions secrets.
 """
-from collections import Counter
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
 import datetime as dt
 import html
+from html.parser import HTMLParser
 import json
+import os
 import re
 import sys
 import time
+from collections import Counter, deque
+from urllib.parse import urljoin, urlparse
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+import xml.etree.ElementTree as ET
 
-CALENDAR = 'https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar'
 HOST = 'www.stirling.wa.gov.au'
-PREFIX = urlparse(CALENDAR).path.rstrip('/') + '/'
-MAX_DETAIL_PAGES = 8
+CALENDAR = 'https://' + HOST + '/attractions-and-recreation/arts-and-events/events-calendar'
+PREFIX = urlparse(CALENDAR).path + '/'
+SEED = CALENDAR + '/city-of-stirling-christmas-lights-2026'
+BASE = os.environ.get('SUPABASE_URL', '').rstrip('/')
+KEY = os.environ.get('SUPABASE_SECRET_KEY', '')
+TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+MAX_PAGES = 110
+FAMILY = ('family', 'families', 'children', 'kids', 'child', 'teen', 'youth',
+          'firework', 'market', 'festival', 'carols', 'christmas', 'movie',
+          'cinema', 'fair', 'playground', 'school holiday', 'all ages',
+          'food truck', 'outdoor', 'concert', 'craft', 'workshop', 'community',
+          'music', 'nature', 'exhibition', 'free')
+EXCLUDE = ('adults only', '18+ only', 'seniors only', 'retired blokes',
+           'business networking', 'justice of the peace')
+MONTHS = {name.lower(): i for i, name in enumerate(
+    'January February March April May June July August September October November December'.split(), 1)}
+DATE_RE = re.compile(r'\b(\d{1,2})\s+(' + '|'.join(MONTHS) + r')(?:\s+(20\d{2}))?\b', re.I)
 
-class InspectHTML(HTMLParser):
+
+def request(url, *, data=None, headers=None, method='GET'):
+    h = headers or {'User-Agent': 'Mozilla/5.0 (compatible; PerthFamilyFinder/3.2)',
+                    'Accept': 'text/html,application/xml,text/xml'}
+    req = Request(url, data=data, headers=h, method=method)
+    with urlopen(req, timeout=30) as response:
+        raw = response.read(3_000_001)
+        if len(raw) > 3_000_000:
+            raise ValueError('Response exceeds 3 MB')
+        return raw.decode('utf-8', 'replace')
+
+
+class Page(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.links = []
         self.lines = []
         self.headings = []
-        self.jsonld = []
+        self.links = []
         self._buf = []
         self._skip = 0
         self._heading = False
-        self._ld = False
-        self._ld_buf = []
+        self._link = None
     def flush(self):
-        s = re.sub(r'\s+', ' ', html.unescape(' '.join(self._buf))).strip()
-        if s:
-            self.lines.append(s)
+        value = re.sub(r'\s+', ' ', html.unescape(' '.join(self._buf))).strip()
+        if value:
+            self.lines.append(value)
         self._buf = []
-        return s
+        return value
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == 'a' and a.get('href'):
-            self.links.append(a['href'])
-        if tag == 'script':
-            self._skip += 1
-            if 'ld+json' in a.get('type', '').lower():
-                self._ld = True
-                self._ld_buf = []
-        elif tag in ('style', 'svg', 'noscript'):
+            self._link = {'href': a['href'], 'text': []}
+        if tag in ('script', 'style', 'noscript', 'svg'):
             self._skip += 1
         if tag in ('h1', 'h2', 'h3'):
             self._heading = True
         if tag in ('div', 'p', 'br', 'li', 'h1', 'h2', 'h3', 'dt', 'dd', 'time', 'section', 'article'):
             self.flush()
     def handle_data(self, data):
-        if self._ld:
-            self._ld_buf.append(data)
-        elif not self._skip:
+        if not self._skip:
             self._buf.append(data)
+            if self._link is not None:
+                self._link['text'].append(data)
     def handle_endtag(self, tag):
         if tag in ('div', 'p', 'br', 'li', 'h1', 'h2', 'h3', 'dt', 'dd', 'time', 'section', 'article'):
             value = self.flush()
             if tag in ('h1', 'h2', 'h3') and value:
                 self.headings.append(value)
                 self._heading = False
-        if tag == 'script':
-            if self._ld:
-                self.jsonld.append(''.join(self._ld_buf))
-                self._ld = False
+        if tag == 'a' and self._link is not None:
+            self._link['text'] = re.sub(r'\s+', ' ', ' '.join(self._link['text'])).strip()
+            self.links.append(self._link)
+            self._link = None
+        if tag in ('script', 'style', 'noscript', 'svg'):
             self._skip = max(0, self._skip - 1)
-        elif tag in ('style', 'svg', 'noscript'):
-            self._skip = max(0, self._skip - 1)
 
 
-def load(url):
-    request = Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; PerthFamilyFinderDiagnostics/3.1)', 'Accept': 'text/html,application/xhtml+xml'})
-    with urlopen(request, timeout=25) as response:
-        raw = response.read(3_000_001)
-        if len(raw) > 3_000_000:
-            raise ValueError('HTML response exceeds 3 MB diagnostic limit')
-        return raw.decode('utf-8', 'replace'), response.status
+def parse_page(url):
+    p = Page()
+    p.feed(request(url))
+    p.flush()
+    return p
 
 
-def safe_text(s, maxlen=160):
-    # Restrict logs to visible public page text; redact email addresses and phone numbers.
-    s = re.sub(r'\s+', ' ', str(s)).strip()
-    s = re.sub(r'\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b', '[email]', s)
-    s = re.sub(r'(?<!\w)(?:\+61|0)[\d\s()-]{8,16}', '[phone]', s)
-    return s[:maxlen]
+def valid_detail(url):
+    p = urlparse(url)
+    slug = p.path[len(PREFIX):].strip('/') if p.path.startswith(PREFIX) else ''
+    return (p.scheme == 'https' and p.hostname == HOST and bool(slug)
+            and '/' not in slug and slug not in ('promote-your-event',))
 
 
-def links_from(page):
-    result = []
-    for href in page.links:
-        url = urljoin(CALENDAR, href).split('#')[0].split('?')[0].rstrip('/')
-        p = urlparse(url)
-        if p.scheme != 'https' or p.hostname != HOST:
+def discover_sitemaps():
+    urls = set()
+    try:
+        robots = request('https://' + HOST + '/robots.txt')
+        maps = re.findall(r'^Sitemap:\s*(\S+)', robots, re.I | re.M)
+    except Exception as exc:
+        print('Sitemap discovery: robots unavailable:', type(exc).__name__)
+        maps = []
+    maps += ['https://' + HOST + '/sitemap.xml']
+    queue = deque(dict.fromkeys(maps))
+    checked = set()
+    while queue and len(checked) < 20 and len(urls) < 300:
+        url = queue.popleft()
+        if url in checked or urlparse(url).hostname != HOST:
             continue
-        if p.path.startswith(PREFIX) and p.path != PREFIX.rstrip('/') and url not in result:
-            result.append(url)
-    return result
+        checked.add(url)
+        try:
+            root = ET.fromstring(request(url))
+        except Exception as exc:
+            print('Sitemap unavailable:', urlparse(url).path, type(exc).__name__)
+            continue
+        for el in root.iter():
+            if el.tag.split('}')[-1] != 'loc' or not el.text:
+                continue
+            loc = el.text.strip().split('?')[0].rstrip('/')
+            if loc.endswith('.xml') and urlparse(loc).hostname == HOST:
+                queue.append(loc)
+            elif valid_detail(loc):
+                urls.add(loc)
+    print('Sitemap event URLs:', len(urls), 'sitemaps inspected:', len(checked))
+    return sorted(urls)
 
 
-def sample_fields(lines):
-    for field in ('Date', 'Address', 'Cost', 'Event types'):
-        matches = [i for i, s in enumerate(lines) if s.casefold() == field.casefold()]
-        print(f'    {field} label count: {len(matches)}')
-        for i in matches[:2]:
-            print('      following lines:', [safe_text(s) for s in lines[i+1:i+5]])
-    candidates = [s for s in lines if re.search(r'\b(?:20\d{2}|January|February|March|April|May|June|July|August|September|October|November|December)\b', s, re.I)]
-    print('    Date-looking text:', [safe_text(s) for s in candidates[:5]])
+def field(lines, label):
+    for i, s in enumerate(lines):
+        if s.casefold() == label.casefold():
+            return lines[i + 1] if i + 1 < len(lines) else ''
+    return ''
 
 
-def inspect(url, detail=False):
-    body, status = load(url)
-    doc = InspectHTML()
-    doc.feed(body)
-    doc.flush()
-    print(f'  HTTP {status}; HTML chars={len(body)}; links={len(doc.links)}; text segments={len(doc.lines)}; JSON-LD blocks={len(doc.jsonld)}')
-    print('  Headings:', [safe_text(x) for x in doc.headings[:6]])
-    if detail:
-        sample_fields(doc.lines)
-        print('    First visible text:', [safe_text(x) for x in doc.lines[:12]])
-    return doc
+def date_range(text):
+    found = list(DATE_RE.finditer(text))
+    if not found:
+        return None
+    explicit = [int(m.group(3)) for m in found if m.group(3)]
+    if not explicit:
+        return None  # Never guess a year.
+    dates = []
+    for m in found:
+        year = int(m.group(3)) if m.group(3) else explicit[-1]
+        try:
+            dates.append(dt.date(year, MONTHS[m.group(2).lower()], int(m.group(1))))
+        except ValueError:
+            return None
+    return dates[0], dates[-1]
+
+
+def category(text):
+    text = text.lower()
+    if 'firework' in text:
+        return 'Fireworks'
+    if any(x in text for x in ('food truck', 'foodtruck', 'market')):
+        return 'Food & markets'
+    if any(x in text for x in ('playground', 'nature play')):
+        return 'Playgrounds'
+    if any(x in text for x in ('trail', 'hiking', 'nature walk')):
+        return 'Outdoor adventures'
+    return 'Family events'
+
+
+def extract(page, url):
+    title = next((x for x in page.headings if x.lower() not in ('events calendar', 'discover more in stirling')), '')
+    if not title:
+        return None, 'no title'
+    date_text = field(page.lines, 'Date')
+    dates = date_range(date_text)
+    if not dates:
+        # Only use a fully written date elsewhere on the same official event page.
+        # For example, Stirling Christmas Lights gives the year in its description.
+        nearby = ' '.join(page.lines)
+        matches = re.findall(r'\b(?:\d{1,2}\s+(?:' + '|'.join(MONTHS) + r')\s+20\d{2})\b', nearby, re.I)
+        for candidate in matches:
+            parsed = date_range(candidate)
+            if parsed and candidate.split()[1].lower() in date_text.lower():
+                dates = parsed
+                break
+    if not dates:
+        # Event pages may omit the year in the Date field but include it in
+        # the description. Do not infer it: log and skip for review.
+        return None, 'no explicit full date'
+    start, end = dates
+    if end < TODAY or start > TODAY + dt.timedelta(days=120):
+        return None, 'expired or beyond 120 days'
+    location = field(page.lines, 'Address')
+    if not location or location.lower() in ('cost', 'get directions', 'event types'):
+        return None, 'missing location'
+    text = ' '.join(page.lines)
+    if not any(x in text.lower() for x in FAMILY) or any(x in title.lower() for x in EXCLUDE):
+        return None, 'not family relevant'
+    # Extract a descriptive paragraph, excluding global navigation and alerts.
+    start_idx = next((i for i, x in enumerate(page.lines) if x == 'Contact details'), 0)
+    description = next((x for x in page.lines[start_idx+1:] if len(x) >= 85 and
+                        'community events calendar showcases' not in x.lower() and
+                        'copyright' not in x.lower() and
+                        'emergency animal disease' not in x.lower()), '')
+    if not description:
+        return None, 'missing description'
+    cost = field(page.lines, 'Cost')
+    row = {'title': title[:250], 'description': description[:1200],
+           'category': category(title + ' ' + description),
+           'location': location[:400], 'event_date': max(TODAY, start).isoformat(),
+           'cost': cost[:100] if cost else None, 'source_url': url}
+    return row, 'accepted'
+
+
+def next_links(page, current):
+    out = []
+    for link in page.links:
+        text = link['text'].lower()
+        if 'next event' in text or 'previous event' in text:
+            url = urljoin(current, link['href']).split('?')[0].split('#')[0].rstrip('/')
+            if valid_detail(url):
+                out.append(url)
+    return out
+
+
+def save(row):
+    headers = {'apikey': KEY, 'Content-Type': 'application/json',
+               'Prefer': 'resolution=ignore-duplicates,return=minimal'}
+    request(BASE + '/rest/v1/activities?on_conflict=source_url', data=json.dumps([row]).encode(),
+            method='POST', headers=headers)
 
 
 def main():
-    print('Perth Family Finder v3.1 | READ-ONLY DIAGNOSTIC | no Supabase writes')
-    print('Timestamp (UTC):', dt.datetime.now(dt.timezone.utc).isoformat())
-    print('Calendar:', CALENDAR)
-    try:
-        doc = inspect(CALENDAR)
-    except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-        print(f'ERROR fetching calendar: {type(exc).__name__}: {exc}', file=sys.stderr)
+    if not BASE.startswith('https://') or not KEY:
+        print('Missing SUPABASE_URL or SUPABASE_SECRET_KEY', file=sys.stderr)
         return 1
-    print('  Raw link examples:', [safe_text(urljoin(CALENDAR, h), 190) for h in doc.links[:12]])
-    matches = links_from(doc)
-    print('  Matching detail links:', len(matches))
-    for url in matches[:12]:
-        print('   ', url)
-    print('  Calendar date labels:')
-    sample_fields(doc.lines)
-    if not matches:
-        print('  DIAGNOSIS: no links under the expected events-calendar path in fetched HTML.')
-    for index, url in enumerate(matches[:MAX_DETAIL_PAGES], 1):
-        print(f'\nDETAIL {index}/{min(len(matches),MAX_DETAIL_PAGES)}: {url}')
+    sitemap_urls = discover_sitemaps()
+    # Next/previous links are a fallback for calendars populated dynamically.
+    queue = deque([SEED] + sitemap_urls)
+    seen = set()
+    reasons = Counter()
+    accepted = 0
+    errors = 0
+    while queue and len(seen) < MAX_PAGES:
+        url = queue.popleft()
+        if url in seen or not valid_detail(url):
+            continue
+        seen.add(url)
         try:
-            inspect(url, detail=True)
-        except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-            print(f'  ERROR detail: {type(exc).__name__}: {exc}')
-        time.sleep(0.5)
-    print('\nDIAGNOSTIC COMPLETE: no database changes made.')
+            page = parse_page(url)
+            for next_url in next_links(page, url):
+                if next_url not in seen and next_url not in queue:
+                    queue.append(next_url)
+            row, reason = extract(page, url)
+            reasons[reason] += 1
+            if row:
+                save(row)
+                accepted += 1
+                print('ACCEPT:', row['title'], '|', row['event_date'], '|', row['location'], flush=True)
+            else:
+                print('SKIP:', reason, '|', url.rsplit('/', 1)[-1], flush=True)
+        except HTTPError as exc:
+            errors += 1
+            print('HTTP ERROR:', exc.code, urlparse(url).path, flush=True)
+            if 'supabase.co' in str(exc.url) and exc.code in (401, 403):
+                return 1
+        except (URLError, TimeoutError, ValueError) as exc:
+            errors += 1
+            print('PAGE ERROR:', type(exc).__name__, urlparse(url).path, flush=True)
+        time.sleep(0.35)
+    print('SUMMARY:', len(seen), 'pages checked;', accepted,
+          'accepted write requests (duplicates may be ignored);', errors,
+          'errors; rejection reasons:', dict(reasons), flush=True)
+    if not seen or errors == len(seen):
+        return 1
+    if not accepted:
+        print('No validated events inserted. Check rejection reasons and source pages.', flush=True)
     return 0
 
 if __name__ == '__main__':
