@@ -1,0 +1,21 @@
+name: Perth family discovery leads
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 22 * * *' # 06:15 Perth time (UTC+8)
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Collect discovery leads
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: python discover.py
