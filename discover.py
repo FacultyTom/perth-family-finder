@@ -31,6 +31,7 @@ SOURCES=[
  dict(name='Joondalup',host='www.joondalup.wa.gov.au',listing='https://www.joondalup.wa.gov.au/whats-on/events-calendar',prefix='/whats-on/events-calendar/',seed=None,limit=100),
  dict(name='Vincent',host='www.vincent.wa.gov.au',listing='https://www.vincent.wa.gov.au/events/',prefix='/events/',seed=None,limit=90),
  dict(name='Subiaco',host='www.subiaco.wa.gov.au',listing='https://www.subiaco.wa.gov.au/see-do/good-to-know/events/',prefix='/see-do/good-to-know/events/',seed=None,limit=90),
+ dict(name='Perth', host='https://allevents.in',listing='https://allevents.in/perth/all',prefix='/perth/all/',seed=None,limit=150),
 ]
 BLOCK=[r'\bwills?\b.{0,40}\bestate\b',r'\bretired blokes?\b',r'\bseniors? (?:club|only|program)\b',r'\btransforming your verge\b',r'\bwaterwise gardening\b',r'\bjustice of the peace\b',r'\b(?:adults? only|18\+|business networking)\b',r'\bprobate\b',r'\baged care\b',r'\b(?:council meeting|briefing session|annual general meeting of electors)\b',r'\b(?:under five|under 5|baby rhymetime|babies only)\b']
 STRONG=[r'\bfamil(?:y|ies)[ -]friendly\b',r'\bfamilies and children\b',r'\bfor (?:kids|children|families|teens)\b',r'\bkids? (?:market|festival|show|workshop|activities|craft|concert)\b',r'\bschool holidays?\b',r'\ball ages\b',r'\b(?:pony rides|face painting|family fun fair)\b',r'\bsuitable for\s*:?\s*(?:families|children|all ages|youth)\b',r'\bages?\s*(?:6|7|8|9|10|11|12|13)\s*\+?\b']
