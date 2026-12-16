@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Perth Family Finder v4.1: source-specific multi-region discovery.
+"""Perth Discovery v4.2: broad-audience, multi-region discovery.
 
 Stirling: sitemap + Next event navigation. Joondalup: Date:/Locations:/Suitable for:.
 Vincent: event body + trailing day/month/year, Venue:, Type:.
@@ -27,16 +27,30 @@ MONTHS={m.lower():i for i,m in enumerate('January February March April May June 
 MONTHS.update({name[:3]:number for name,number in list(MONTHS.items())})
 DATE_RE=re.compile(r'\b(\d{1,2})\s+('+'|'.join(sorted(MONTHS,key=len,reverse=True))+r')(?:\s*,?\s*(20\d{2}))?\b',re.I)
 SOURCES=[
- dict(name='Perth', host='https://allevents.in',listing='https://allevents.in/perth/all',prefix='/perth/all/',seed=None,limit=150),
+ dict(name='Perth',host='visitperth.com',listing='https://visitperth.com/events',prefix='/events/',seed='https://visitperth.com/events/rio-tinto-christmas-lights-trail-activation-hubs',limit=150),
  dict(name='Stirling',host='www.stirling.wa.gov.au',listing='https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar',prefix='/attractions-and-recreation/arts-and-events/events-calendar/',seed='https://www.stirling.wa.gov.au/attractions-and-recreation/arts-and-events/events-calendar/city-of-stirling-christmas-lights-2026',limit=100),
  dict(name='Joondalup',host='www.joondalup.wa.gov.au',listing='https://www.joondalup.wa.gov.au/whats-on/events-calendar',prefix='/whats-on/events-calendar/',seed=None,limit=100),
  dict(name='Vincent',host='www.vincent.wa.gov.au',listing='https://www.vincent.wa.gov.au/events/',prefix='/events/',seed=None,limit=90),
  dict(name='Subiaco',host='www.subiaco.wa.gov.au',listing='https://www.subiaco.wa.gov.au/see-do/good-to-know/events/',prefix='/see-do/good-to-know/events/',seed=None,limit=90),
 ]
-BLOCK=[r'\bwills?\b.{0,40}\bestate\b',r'\bretired blokes?\b',r'\bseniors? (?:club|only|program)\b',r'\btransforming your verge\b',r'\bwaterwise gardening\b',r'\bjustice of the peace\b',r'\b(?:adults? only|18\+|business networking)\b',r'\bprobate\b',r'\baged care\b',r'\b(?:council meeting|briefing session|annual general meeting of electors)\b',r'\b(?:under five|under 5|baby rhymetime|babies only)\b']
-STRONG=[r'\bfamil(?:y|ies)[ -]friendly\b',r'\bfamilies and children\b',r'\bfor (?:kids|children|families|teens)\b',r'\bkids? (?:market|festival|show|workshop|activities|craft|concert)\b',r'\bschool holidays?\b',r'\ball ages\b',r'\b(?:pony rides|face painting|family fun fair)\b',r'\bsuitable for\s*:?\s*(?:families|children|all ages|youth)\b',r'\bages?\s*(?:6|7|8|9|10|11|12|13)\s*\+?\b']
-ACTIVITY=[r'\bfireworks?\b',r'\bcarols?\b',r'\bchristmas lights?\b',r'\b(?:food truck|twilight|night|kids) market\b',r'\b(?:festival|carnival|outdoor cinema|movie night|playground|nature play|skate park)\b']
-
+# Classify all genuine events; audience is a filter, not an exclusion criterion.
+THEME_WORDS={'Christmas':('christmas','festive','santa','carol','yuletide'),
+ 'Lights':('light trail','christmas lights','light display'),
+ 'Carols':('carol',),'Markets':('market',),'Santa':('santa',),
+ 'Performances':('concert','theatre','performance','musical'),
+ 'Religious Services':('church service','christmas mass')}
+def tags_for(text):
+ t=text.lower()
+ return [tag for tag,words in THEME_WORDS.items() if any(word in t for word in words)]
+def audience_for(text):
+ t=text.lower(); result=[]
+ for label,words in [('Young Kids',('toddlers','young kids','preschool')),
+                     ('Older Kids',('children','kids','families','family')),
+                     ('Teens',('teens','teenagers','youth')),
+                     ('Seniors',('seniors','older adults','grandparents')),
+                     ('Adults',('adults','18+'))]:
+  if any(w in t for w in words):result.append(label)
+ return result
 class Page(HTMLParser):
  def __init__(self):
   super().__init__();self.lines=[];self.headings=[];self.links=[];self.buf=[];self.skip=0;self.link=None
@@ -120,22 +134,27 @@ def parse_dates(text):
 
 def category(text):
  t=text.lower()
- if 'firework' in t:return 'Fireworks'
- if 'market' in t or 'food truck' in t:return 'Food & markets'
- if 'playground' in t or 'nature play' in t:return 'Playgrounds'
- if 'trail' in t or 'hiking' in t:return 'Outdoor adventures'
- return 'Family events'
+ if 'firework' in t:return 'Fireworks & Celebrations'
+ if 'market' in t or 'food truck' in t:return 'Food & Markets'
+ if 'playground' in t or 'nature play' in t:return 'Playgrounds & Kids'
+ if 'trail' in t or 'hiking' in t:return 'Outdoors & Nature'
+ return 'Christmas & Seasonal' if any(w in t for w in ('christmas','santa','festive')) else 'Festivals & Community'
 
 def extract(src,p,url):
  name=src['name'];lines=p.lines
  title=next((x for x in p.headings if x.lower() not in ('events calendar','events','discover more in stirling',"what's on",'general','all events','in this section')),'')
  if not title:return None,'no title'
- if name=='Stirling':
+ if name=='Perth':
+  date_text=field(lines,'When') or field(lines,'Date')
+  location=field(lines,'Location');cost=field(lines,'Price') or field(lines,'Tickets')
+  if not parse_dates(date_text):
+   date_text=next((x for x in lines if DATE_RE.search(x) and re.search(r'20\d{2}',x)),'')
+  if not location:
+   location=next((lines[i+1] for i,x in enumerate(lines[:-1]) if x.casefold()=='location:'),'')
+ elif name=='Stirling':
   date_text=field(lines,'Date');location=field(lines,'Address');cost=field(lines,'Cost')
  elif name=='Joondalup':
   date_text=field(lines,'Date');location=field(lines,'Locations') or field(lines,'Location');cost=field(lines,'Cost')
-  suitable=field(lines,'Suitable for')
-  if re.search(r'\badults?\b',suitable,re.I) and not re.search(r'\b(?:families|children|all ages)\b',suitable,re.I):return None,'adult audience'
  elif name=='Vincent':
   # Vincent uses an event information block at the bottom of the detail page.
   # Example: "Wednesday 16 December 2026", "Venue:", "Free", "Type: General".
@@ -159,11 +178,12 @@ def extract(src,p,url):
  desc=next((s for s in text if len(s)>=70 and s!=title and not s.lower().startswith(("if you're looking",'the city of','contact details','copyright','this events calendar'))),'')
  if not desc:return None,'missing description'
  tags=' '.join(text[:35]);context=(title+' '+desc+' '+tags).lower()
- if any(re.search(x,context,re.I) for x in BLOCK):return None,'adult or unsuitable'
- if not (any(re.search(x,context,re.I) for x in STRONG) or any(re.search(x,title+' '+desc,re.I) for x in ACTIVITY)):
-  return None,'no family evidence'
+ # Only verified dated, located event pages are accepted. No family-only filtering.
  return {'title':title[:250],'description':desc[:1200],'category':category(title+' '+desc),'location':location[:400],
-         'event_date':max(start,TODAY).isoformat(),'cost':cost[:100] if cost else None,'source_url':url},'accepted'
+         'event_date':start.isoformat(),'start_at':start.isoformat(),'cost':cost[:100] if cost else None,'source_url':url,
+         'themes':tags_for(context),'audiences':audience_for(context),'source_name':name,
+         'council':'City of Perth' if name=='Perth' else ('Town of Cambridge' if name=='Cambridge' else 'City of '+name),
+         'region':'Perth CBD' if name=='Perth' else None,'status':'confirmed'},'accepted'
 
 def save(row):
  h={'apikey':KEY,'Content-Type':'application/json','Prefer':'resolution=ignore-duplicates,return=minimal'}
